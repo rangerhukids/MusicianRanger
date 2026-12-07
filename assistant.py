@@ -39,6 +39,10 @@ calls = PyTgCalls(client)
 active = {}
 
 
+def run(coro):
+    return client.loop.run_until_complete(coro)
+
+
 def db_connect():
     conn = sqlite3.connect(DB_PATH, timeout=20)
     conn.row_factory = sqlite3.Row
@@ -154,7 +158,7 @@ def start_track(chat_id):
             track['preview_url']
         )
 
-        calls.play(int(chat_id), stream_url)
+        run(calls.play(int(chat_id), stream_url))
 
         set_status(
             track['id'],
@@ -193,7 +197,7 @@ def stop_active(chat_id, final_status):
     item = active.pop(str(chat_id), None)
 
     try:
-        calls.leave_call(int(chat_id))
+        run(calls.leave_call(int(chat_id)))
     except Exception:
         log.debug(
             'leave_call ignored for %s',
@@ -223,10 +227,10 @@ def process_controls():
 
         try:
             if action == 'pause':
-                calls.pause(int(chat_id))
+                run(calls.pause(int(chat_id)))
 
             elif action == 'resume':
-                calls.resume(int(chat_id))
+                run(calls.resume(int(chat_id)))
 
             elif action == 'skip':
                 stop_active(chat_id, 'skipped')
@@ -248,10 +252,10 @@ def process_controls():
 
             elif action.startswith('volume:'):
                 volume = int(action.split(':', 1)[1])
-                calls.change_volume_call(
+                run(calls.change_volume_call(
                     int(chat_id),
                     volume
-                )
+                ))
 
             elif action == 'shuffle':
                 with db_connect() as conn:
@@ -335,9 +339,9 @@ def main():
     log.info('Starting Malik Music Telethon assistant...')
 
     client.start()
-    calls.start()
+    run(calls.start())
 
-    me = client.get_me()
+    me = run(client.get_me())
 
     log.info(
         'Telethon session active as @%s (%s)',
