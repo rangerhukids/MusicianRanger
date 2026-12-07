@@ -1,242 +1,289 @@
 import os
-import time
+import asyncio
 import logging
 import sqlite3
-import threading
 
-from pyrogram import Client
-from pytgcalls import PyTgCalls
+from pyrogram import Client, idle
+from pytgcalls import PyTgCalls, filters
+from pytgcalls.types import StreamEnded
 
-API_ID = int(os.getenv("API_ID", "0"))
-API_HASH = os.getenv("API_HASH", "")
-SESSION = os.getenv("ASSISTANT_SESSION", "")
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s"
+)
 
-DB_PATH = os.getenv(
+API_ID = int(os.environ["API_ID"])
+API_HASH = os.environ["API_HASH"]
+SESSION = os.environ["ASSISTANT_SESSION"]
+
+DATABASE = os.getenv(
     "DATABASE_PATH",
     "/app/data/malik_music.sqlite"
 )
 
-logging.basicConfig(
-    level=os.getenv("LOG_LEVEL", "INFO"),
-    format="%(asctime)s %(levelname)s %(message)s"
-)
-
-log = logging.getLogger("malik-assistant")
-
-if not API_ID or not API_HASH or not SESSION:
-    raise RuntimeError(
-        "API_ID, API_HASH and ASSISTANT_SESSION are required."
-    )
-
-
-def connect_db():
-    conn = sqlite3.connect(DB_PATH, timeout=15)
-    conn.row_factory = sqlite3.Row
-    return conn
-
-
-client = Client(
+assistant = Client(
     "malik_assistant",
     api_id=API_ID,
     api_hash=API_HASH,
     session_string=SESSION
 )
 
-calls = PyTgCalls(client)
+calls = PyTgCalls(assistant)
 
-active = {}
-active_lock = threading.Lock()
-
-
-def mark_status(queue_id, status):
-    with connect_db() as conn:
-        conn.execute(
-            "UPDATE queue SET status=? WHERE id=?",
-            (status, queue_id)
-        )
-        conn.commit()
+playing = set()
+locks = {}
 
 
-def next_track(chat_id):
-    with connect_db() as conn:
-        row = conn.execute(
-            """
-            SELECT * FROM queue
-            WHERE chat_id=? AND status='queued'
-            ORDER BY id LIMIT 1
-            """,
-            (str(chat_id),)
-        ).fetchone()
-
-        if row:
-            conn.execute(
-                "UPDATE queue SET status='playing' WHERE id=?",
-                (row["id"],)
-            )
-            conn.commit()
-
-        return dict(row) if row else None
+def get_lock(chat_id):
+    if chat_id not in locks:
+        locks[chat_id] = asyncio.Lock()
+    return locks[chat_id]
 
 
-def start_track(chat_id):
-    track = next_track(chat_id)
+def connect_db():
+    return sqlite3.connect(DATABASE, timeout=30)
 
-    if not track:
-        with active_lock:
-            active.pop(str(chat_id), None)
-        return
+
+def get_next_track(chat_id):
+    con = connect_db()
+    con.row_factory = sqlite3.Row
 
     try:
-        calls.play(int(chat_id), track["preview_url"])
-
-        with active_lock:
-            active[str(chat_id)] = {
-                "queue_id": track["id"],
-                "started": time.time(),
-                "duration": int(track["duration"] or 30)
-            }
-
-        log.info("Playing %s in %s", track["title"], chat_id)
-
-    except Exception:
-        log.exception("Playback failed in %s", chat_id)
-        mark_status(track["id"], "failed")
+        return con.execute("""
+            SELECT *
+            FROM queue
+            WHERE chat_id = ?
+            AND status = 'queued'
+            ORDER BY id ASC
+            LIMIT 1
+        """, (str(chat_id),)).fetchone()
+    finally:
+        con.close()
 
 
-def process_controls():
-    with connect_db() as conn:
-        controls = conn.execute(
-            """
-            SELECT * FROM controls
-            WHERE processed=0
-            ORDER BY id LIMIT 50
-            """
-        ).fetchall()
+def update_track(track_id, status):
+    con = connect_db()
 
-        for control in controls:
-            chat_id = str(control["chat_id"])
-            action = control["action"]
+    try:
+        con.execute("""
+            UPDATE queue
+            SET status = ?
+            WHERE id = ?
+        """, (status, track_id))
 
-            try:
-                if action == "pause":
-                    calls.pause(int(chat_id))
+        con.commit()
+    finally:
+        con.close()
 
-                elif action == "resume":
-                    calls.resume(int(chat_id))
 
-                elif action in ("skip", "stop"):
-                    calls.leave_call(int(chat_id))
+def get_playing_track(chat_id):
+    con = connect_db()
+    con.row_factory = sqlite3.Row
 
-                    with active_lock:
-                        current = active.pop(chat_id, None)
+    try:
+        return con.execute("""
+            SELECT *
+            FROM queue
+            WHERE chat_id = ?
+            AND status = 'playing'
+            ORDER BY id DESC
+            LIMIT 1
+        """, (str(chat_id),)).fetchone()
+    finally:
+        con.close()
 
-                    if current:
-                        mark_status(
-                            current["queue_id"],
-                            "skipped" if action == "skip" else "stopped"
-                        )
 
-                    if action == "skip":
-                        start_track(chat_id)
+async def play_next(chat_id):
+    async with get_lock(chat_id):
 
-                    elif action == "stop":
-                        with connect_db() as qdb:
-                            qdb.execute(
-                                """
-                                UPDATE queue
-                                SET status='stopped'
-                                WHERE chat_id=? AND status='queued'
-                                """,
-                                (chat_id,)
-                            )
-                            qdb.commit()
+        if chat_id in playing:
+            return
 
-                elif action == "clearqueue":
-                    pass
+        track = get_next_track(chat_id)
 
-                elif action.startswith("volume:"):
-                    volume = int(action.split(":", 1)[1])
-                    calls.change_volume_call(int(chat_id), volume)
+        if not track:
+            logging.info("Queue empty: %s", chat_id)
+            return
 
-            except Exception:
-                log.exception(
-                    "Control failed: %s for %s",
-                    action,
-                    chat_id
-                )
+        audio_url = track["preview_url"]
 
-            conn.execute(
-                "UPDATE controls SET processed=1 WHERE id=?",
-                (control["id"],)
+        if not audio_url:
+            update_track(track["id"], "failed")
+            return
+
+        try:
+            await calls.play(
+                int(chat_id),
+                audio_url
             )
 
-        conn.commit()
+            update_track(track["id"], "playing")
+            playing.add(chat_id)
 
+            logging.info(
+                "Playing track %s in %s",
+                track["title"],
+                chat_id
+            )
 
-def process_queues():
-    with connect_db() as conn:
-        groups = conn.execute(
-            """
-            SELECT DISTINCT chat_id FROM queue
-            WHERE status='queued'
-            """
-        ).fetchall()
-
-    for row in groups:
-        chat_id = str(row["chat_id"])
-
-        with active_lock:
-            is_active = chat_id in active
-
-        if not is_active:
-            start_track(chat_id)
-
-    now = time.time()
-    finished = []
-
-    with active_lock:
-        for chat_id, item in list(active.items()):
-            if now - item["started"] >= item["duration"] + 3:
-                finished.append((chat_id, item))
-
-    for chat_id, item in finished:
-        try:
-            calls.leave_call(int(chat_id))
         except Exception:
-            pass
+            logging.exception(
+                "Playback failed in group %s",
+                chat_id
+            )
 
-        mark_status(item["queue_id"], "finished")
-
-        with active_lock:
-            active.pop(chat_id, None)
-
-        start_track(chat_id)
+            update_track(track["id"], "failed")
 
 
-def main():
-    log.info("Starting Malik Music assistant...")
+@calls.on_update(filters.stream_end())
+async def stream_finished(_, update: StreamEnded):
+    chat_id = str(update.chat_id)
 
-    client.start()
-    calls.start()
+    async with get_lock(chat_id):
+        track = get_playing_track(chat_id)
 
-    me = client.get_me()
+        if track:
+            update_track(track["id"], "finished")
 
-    log.info(
-        "Assistant logged in as @%s (%s)",
-        me.username,
-        me.id
-    )
+        playing.discard(chat_id)
 
+    await play_next(chat_id)
+
+
+async def process_controls():
     while True:
+        con = connect_db()
+        con.row_factory = sqlite3.Row
+
         try:
-            process_controls()
-            process_queues()
+            controls = con.execute("""
+                SELECT *
+                FROM controls
+                WHERE processed = 0
+                ORDER BY id ASC
+                LIMIT 50
+            """).fetchall()
+
+            for control in controls:
+                chat_id = int(control["chat_id"])
+                action = control["action"]
+
+                try:
+                    if action == "pause":
+                        await calls.pause(chat_id)
+
+                    elif action == "resume":
+                        await calls.resume(chat_id)
+
+                    elif action == "skip":
+                        async with get_lock(chat_id):
+                            track = get_playing_track(chat_id)
+
+                            if track:
+                                update_track(track["id"], "finished")
+
+                            playing.discard(chat_id)
+
+                            await calls.leave_call(chat_id)
+
+                        await play_next(chat_id)
+
+                    elif action == "stop":
+                        async with get_lock(chat_id):
+                            track = get_playing_track(chat_id)
+
+                            if track:
+                                update_track(track["id"], "stopped")
+
+                            playing.discard(chat_id)
+
+                            await calls.leave_call(chat_id)
+
+                    elif action == "clearqueue":
+                        pass
+
+                    elif action == "shuffle":
+                        pass
+
+                    elif action.startswith("volume:"):
+                        volume = int(action.split(":")[1])
+
+                        await calls.change_volume_call(
+                            chat_id,
+                            volume
+                        )
+
+                    con.execute("""
+                        UPDATE controls
+                        SET processed = 1
+                        WHERE id = ?
+                    """, (control["id"],))
+
+                except Exception:
+                    logging.exception(
+                        "Control failed: %s",
+                        action
+                    )
+
+                    con.execute("""
+                        UPDATE controls
+                        SET processed = 1
+                        WHERE id = ?
+                    """, (control["id"],))
+
+            con.commit()
 
         except Exception:
-            log.exception("Assistant loop error")
+            logging.exception("Control worker error")
 
-        time.sleep(2)
+        finally:
+            con.close()
+
+        await asyncio.sleep(1)
+
+
+async def process_queues():
+    while True:
+        con = connect_db()
+
+        try:
+            groups = con.execute("""
+                SELECT DISTINCT chat_id
+                FROM queue
+                WHERE status = 'queued'
+            """).fetchall()
+
+            for row in groups:
+                chat_id = int(row[0])
+
+                if chat_id not in playing:
+                    await play_next(chat_id)
+
+        except Exception:
+            logging.exception("Queue worker error")
+
+        finally:
+            con.close()
+
+        await asyncio.sleep(3)
+
+
+async def main():
+    logging.info("Starting Malik Music assistant...")
+
+    await assistant.start()
+    await calls.start()
+
+    logging.info("Assistant connected to Telegram.")
+
+    asyncio.create_task(process_controls())
+    asyncio.create_task(process_queues())
+
+    await idle()
+
+    await calls.stop()
+    await assistant.stop()
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())
