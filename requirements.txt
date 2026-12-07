@@ -1,4 +1,4 @@
-Pyrogram==2.0.106
+pyrogrammod>=2.1.2
 TgCrypto==1.2.5
 py-tgcalls==3.0.1
 yt-dlp
