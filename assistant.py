@@ -1,450 +1,380 @@
 import os
-import asyncio
-import logging
+import time
 import sqlite3
+import logging
 from pathlib import Path
 
-from pyrogram import Client
+import yt_dlp
+from telethon import TelegramClient
+from telethon.sessions import StringSession
 from pytgcalls import PyTgCalls
-from pytgcalls import filters as call_filters
-from pytgcalls.types import MediaStream, AudioQuality
-from pytgcalls.types import StreamEnded
 
-
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-# CONFIGURATION
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-API_ID = int(os.getenv("API_ID", "0"))
-API_HASH = os.getenv("API_HASH", "")
-SESSION = os.getenv("ASSISTANT_SESSION", "")
-
-DB_PATH = os.getenv(
-    "DATABASE_PATH",
-    "/app/data/malik_music.sqlite"
-)
-
-LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
+API_ID = int(os.getenv('API_ID', '0'))
+API_HASH = os.getenv('API_HASH', '')
+SESSION = os.getenv('ASSISTANT_SESSION', '')
+DB_PATH = os.getenv('DATABASE_PATH', '/app/data/malik_music.sqlite')
+LOG_LEVEL = os.getenv('LOG_LEVEL', 'INFO').upper()
 
 logging.basicConfig(
     level=LOG_LEVEL,
-    format="%(asctime)s | %(levelname)s | %(message)s"
+    format='%(asctime)s %(levelname)s %(message)s'
 )
 
-log = logging.getLogger("MALIK-ASSISTANT")
+log = logging.getLogger('malik-assistant')
 
 if not API_ID or not API_HASH or not SESSION:
     raise RuntimeError(
-        "Missing API_ID, API_HASH or ASSISTANT_SESSION!"
+        'Missing API_ID, API_HASH or Telethon ASSISTANT_SESSION.'
     )
 
 Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
 
-
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-# DATABASE
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-def connect_db():
-    conn = sqlite3.connect(
-        DB_PATH,
-        timeout=30
-    )
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout=30000")
-    return conn
-
-
-def execute(query, params=()):
-    with connect_db() as conn:
-        cursor = conn.execute(query, params)
-        conn.commit()
-        return cursor
-
-
-def fetch_one(query, params=()):
-    with connect_db() as conn:
-        return conn.execute(query, params).fetchone()
-
-
-def fetch_all(query, params=()):
-    with connect_db() as conn:
-        return conn.execute(query, params).fetchall()
-
-
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-# TELEGRAM CLIENT
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-client = Client(
-    name="malik_assistant",
-    api_id=API_ID,
-    api_hash=API_HASH,
-    session_string=SESSION,
-    in_memory=True
+client = TelegramClient(
+    StringSession(SESSION),
+    API_ID,
+    API_HASH
 )
 
 calls = PyTgCalls(client)
-
-active_tracks = {}
-chat_locks = {}
+active = {}
 
 
-def get_lock(chat_id):
-    if chat_id not in chat_locks:
-        chat_locks[chat_id] = asyncio.Lock()
-
-    return chat_locks[chat_id]
-
-
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-# QUEUE HELPERS
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-def get_next_track(chat_id):
-    return fetch_one(
-        """
-        SELECT *
-        FROM queue
-        WHERE chat_id=?
-        AND status='queued'
-        ORDER BY created_at ASC, id ASC
-        LIMIT 1
-        """,
-        (str(chat_id),)
-    )
+def db_connect():
+    conn = sqlite3.connect(DB_PATH, timeout=20)
+    conn.row_factory = sqlite3.Row
+    conn.execute('PRAGMA busy_timeout=20000')
+    return conn
 
 
-def update_track(queue_id, status):
-    execute(
-        "UPDATE queue SET status=? WHERE id=?",
-        (status, queue_id)
-    )
+def set_status(queue_id, status, duration=None):
+    with db_connect() as conn:
+        if duration is None:
+            conn.execute(
+                'UPDATE queue SET status=? WHERE id=?',
+                (status, queue_id)
+            )
+        else:
+            conn.execute(
+                'UPDATE queue SET status=?, duration=? WHERE id=?',
+                (status, int(duration), queue_id)
+            )
+
+        conn.commit()
 
 
-async def start_next(chat_id):
+def claim_next(chat_id):
+    with db_connect() as conn:
+        conn.execute('BEGIN IMMEDIATE')
 
-    chat_id = str(chat_id)
+        row = conn.execute(
+            """
+            SELECT *
+            FROM queue
+            WHERE chat_id=? AND status='queued'
+            ORDER BY created_at, id
+            LIMIT 1
+            """,
+            (str(chat_id),)
+        ).fetchone()
 
-    async with get_lock(chat_id):
+        if row:
+            updated = conn.execute(
+                """
+                UPDATE queue
+                SET status='starting'
+                WHERE id=? AND status='queued'
+                """,
+                (row['id'],)
+            ).rowcount
 
-        if chat_id in active_tracks:
-            return
+            if not updated:
+                conn.rollback()
+                return None
 
-        while True:
+            conn.commit()
+            return dict(row)
 
-            track = get_next_track(chat_id)
-
-            if not track:
-                log.info("Queue finished: %s", chat_id)
-                return
-
-            queue_id = track["id"]
-            youtube_url = track["preview_url"]
-
-            update_track(queue_id, "playing")
-
-            try:
-
-                log.info(
-                    "Starting: %s | %s",
-                    track["title"],
-                    chat_id
-                )
-
-                media = MediaStream(
-                    youtube_url,
-                    AudioQuality.HIGH,
-                    ytdlp_parameters="--no-playlist"
-                )
-
-                await calls.play(
-                    int(chat_id),
-                    media
-                )
-
-                active_tracks[chat_id] = {
-                    "queue_id": queue_id,
-                    "title": track["title"],
-                    "artist": track["artist"] or "Unknown",
-                    "url": youtube_url,
-                    "requested_by": track["requested_by"] or "Unknown"
-                }
-
-                log.info(
-                    "Now playing: %s",
-                    track["title"]
-                )
-
-                return
-
-            except Exception as error:
-
-                log.exception(
-                    "Playback failed: %s",
-                    track["title"]
-                )
-
-                update_track(queue_id, "failed")
-
-                try:
-                    await client.send_message(
-                        int(chat_id),
-                        "⚠️ Couldn't play this track. Trying the next song."
-                    )
-                except Exception:
-                    pass
+        conn.commit()
+        return None
 
 
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-# STREAM END EVENT
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+def resolve_youtube(watch_url):
+    options = {
+        'format': 'bestaudio/best',
+        'quiet': True,
+        'no_warnings': True,
+        'noplaylist': True,
+        'socket_timeout': 20,
+        'retries': 2,
+        'fragment_retries': 2,
+        'extractor_retries': 2,
+    }
 
-@calls.on_update(call_filters.stream_end())
-async def stream_finished(
-    _: PyTgCalls,
-    update: StreamEnded
-):
+    with yt_dlp.YoutubeDL(options) as ydl:
+        info = ydl.extract_info(watch_url, download=False)
 
-    chat_id = str(update.chat_id)
+        if not info:
+            raise RuntimeError(
+                'YouTube did not return media information.'
+            )
 
-    async with get_lock(chat_id):
+        stream_url = info.get('url')
 
-        current = active_tracks.pop(
-            chat_id,
-            None
+        if not stream_url:
+            formats = (
+                info.get('requested_formats')
+                or info.get('formats')
+                or []
+            )
+
+            audio = next(
+                (
+                    f for f in reversed(formats)
+                    if f.get('acodec') != 'none' and f.get('url')
+                ),
+                None
+            )
+
+            stream_url = audio.get('url') if audio else None
+
+        if not stream_url:
+            raise RuntimeError('No playable audio stream found.')
+
+        return stream_url, int(info.get('duration') or 0)
+
+
+def start_track(chat_id):
+    track = claim_next(chat_id)
+
+    if not track:
+        return False
+
+    try:
+        stream_url, duration = resolve_youtube(
+            track['preview_url']
         )
 
-        if current:
-            update_track(
-                current["queue_id"],
-                "finished"
-            )
+        calls.play(int(chat_id), stream_url)
 
-            log.info(
-                "Finished: %s",
-                current["title"]
-            )
+        set_status(
+            track['id'],
+            'playing',
+            duration
+        )
 
-    await start_next(chat_id)
+        active[str(chat_id)] = {
+            'queue_id': track['id'],
+            'started_at': time.monotonic(),
+            'duration': duration,
+            'title': track['title'],
+        }
+
+        log.info(
+            'Playback started: %s | chat=%s | duration=%s',
+            track['title'],
+            chat_id,
+            duration
+        )
+
+        return True
+
+    except Exception as exc:
+        log.exception(
+            'Playback failed for queue item %s: %s',
+            track['id'],
+            exc
+        )
+
+        set_status(track['id'], 'failed')
+        return False
 
 
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-# CONTROL PROCESSOR
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+def stop_active(chat_id, final_status):
+    item = active.pop(str(chat_id), None)
 
-async def process_controls():
+    try:
+        calls.leave_call(int(chat_id))
+    except Exception:
+        log.debug(
+            'leave_call ignored for %s',
+            chat_id,
+            exc_info=True
+        )
 
-    controls = fetch_all(
-        """
-        SELECT *
-        FROM controls
-        WHERE processed=0
-        ORDER BY id ASC
-        LIMIT 30
-        """
-    )
+    if item:
+        set_status(item['queue_id'], final_status)
 
-    for control in controls:
 
-        control_id = control["id"]
-        chat_id = str(control["chat_id"])
-        action = control["action"]
+def process_controls():
+    with db_connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT *
+            FROM controls
+            WHERE processed=0
+            ORDER BY id
+            LIMIT 40
+            """
+        ).fetchall()
+
+    for row in rows:
+        chat_id = str(row['chat_id'])
+        action = row['action']
 
         try:
+            if action == 'pause':
+                calls.pause(int(chat_id))
 
-            current = active_tracks.get(chat_id)
+            elif action == 'resume':
+                calls.resume(int(chat_id))
 
-            if action == "pause":
+            elif action == 'skip':
+                stop_active(chat_id, 'skipped')
+                start_track(chat_id)
 
-                await calls.pause(int(chat_id))
+            elif action == 'stop':
+                stop_active(chat_id, 'stopped')
 
-                log.info("Paused: %s", chat_id)
-
-            elif action == "resume":
-
-                await calls.resume(int(chat_id))
-
-                log.info("Resumed: %s", chat_id)
-
-            elif action == "skip":
-
-                await calls.leave_call(int(chat_id))
-
-                if current:
-                    update_track(
-                        current["queue_id"],
-                        "skipped"
-                    )
-
-                    active_tracks.pop(chat_id, None)
-
-                await start_next(chat_id)
-
-            elif action == "stop":
-
-                await calls.leave_call(int(chat_id))
-
-                if current:
-                    update_track(
-                        current["queue_id"],
-                        "stopped"
-                    )
-
-                    active_tracks.pop(chat_id, None)
-
-                execute(
-                    """
-                    UPDATE queue
-                    SET status='stopped'
-                    WHERE chat_id=?
-                    AND status='queued'
-                    """,
-                    (chat_id,)
-                )
-
-            elif action == "clearqueue":
-
-                execute(
-                    """
-                    UPDATE queue
-                    SET status='cancelled'
-                    WHERE chat_id=?
-                    AND status='queued'
-                    """,
-                    (chat_id,)
-                )
-
-            elif action == "shuffle":
-
-                rows = fetch_all(
-                    """
-                    SELECT id
-                    FROM queue
-                    WHERE chat_id=?
-                    AND status='queued'
-                    ORDER BY RANDOM()
-                    """,
-                    (chat_id,)
-                )
-
-                import time
-
-                base = int(time.time() * 1000)
-
-                for position, row in enumerate(rows):
-                    execute(
+                with db_connect() as conn:
+                    conn.execute(
                         """
                         UPDATE queue
-                        SET created_at=?
-                        WHERE id=?
+                        SET status='stopped'
+                        WHERE chat_id=? AND status='queued'
                         """,
-                        (base + position, row["id"])
+                        (chat_id,)
                     )
+                    conn.commit()
 
-            elif action.startswith("volume:"):
-
-                volume = int(
-                    action.split(":", 1)[1]
-                )
-
-                await calls.change_volume_call(
+            elif action.startswith('volume:'):
+                volume = int(action.split(':', 1)[1])
+                calls.change_volume_call(
                     int(chat_id),
                     volume
                 )
 
-            execute(
-                "UPDATE controls SET processed=1 WHERE id=?",
-                (control_id,)
-            )
+            elif action == 'shuffle':
+                with db_connect() as conn:
+                    rows_to_shuffle = conn.execute(
+                        """
+                        SELECT id
+                        FROM queue
+                        WHERE chat_id=? AND status='queued'
+                        ORDER BY RANDOM()
+                        """,
+                        (chat_id,)
+                    ).fetchall()
 
-        except Exception:
+                    now = int(time.time() * 1000)
 
-            log.exception(
-                "Control failed: %s | %s",
+                    for index, item in enumerate(rows_to_shuffle):
+                        conn.execute(
+                            """
+                            UPDATE queue
+                            SET created_at=?
+                            WHERE id=?
+                            """,
+                            (now + index, item['id'])
+                        )
+
+                    conn.commit()
+
+            log.info(
+                'Control processed: %s chat=%s',
                 action,
                 chat_id
             )
 
-            # Failed commands are marked processed to prevent
-            # the same broken command from repeating forever.
-            execute(
-                "UPDATE controls SET processed=1 WHERE id=?",
-                (control_id,)
+        except Exception:
+            log.exception(
+                'Control failed: %s chat=%s',
+                action,
+                chat_id
             )
 
-
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-# QUEUE WORKER
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-async def process_queues():
-
-    rows = fetch_all(
-        """
-        SELECT DISTINCT chat_id
-        FROM queue
-        WHERE status='queued'
-        """
-    )
-
-    for row in rows:
-
-        chat_id = str(row["chat_id"])
-
-        if chat_id not in active_tracks:
-            await start_next(chat_id)
+        finally:
+            with db_connect() as conn:
+                conn.execute(
+                    'UPDATE controls SET processed=1 WHERE id=?',
+                    (row['id'],)
+                )
+                conn.commit()
 
 
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-# STARTUP
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+def process_queues():
+    with db_connect() as conn:
+        chats = conn.execute(
+            """
+            SELECT DISTINCT chat_id
+            FROM queue
+            WHERE status='queued'
+            """
+        ).fetchall()
 
-async def main():
+    for row in chats:
+        chat_id = str(row['chat_id'])
 
-    log.info("Starting MALIK MUSIC assistant...")
+        if chat_id not in active:
+            start_track(chat_id)
 
-    await calls.start()
+    now = time.monotonic()
+    finished = []
 
-    me = await client.get_me()
+    for chat_id, item in list(active.items()):
+        duration = item['duration']
+
+        if duration > 0 and now - item['started_at'] >= duration + 3:
+            finished.append(chat_id)
+
+    for chat_id in finished:
+        stop_active(chat_id, 'finished')
+        start_track(chat_id)
+
+
+def main():
+    log.info('Starting Malik Music Telethon assistant...')
+
+    client.start()
+    calls.start()
+
+    me = client.get_me()
 
     log.info(
-        "Assistant logged in: @%s | ID: %s",
-        me.username,
+        'Telethon session active as @%s (%s)',
+        me.username or 'no_username',
         me.id
     )
 
-    # Recover unfinished tracks after a Railway restart.
-    execute(
-        """
-        UPDATE queue
-        SET status='queued'
-        WHERE status='playing'
-        """
+    log.info(
+        'Assistant ready. Make sure it is in the group '
+        'and the voice chat is active.'
     )
 
     while True:
-
         try:
-
-            await process_controls()
-            await process_queues()
+            process_controls()
+            process_queues()
 
         except Exception:
+            log.exception('Assistant loop error')
 
-            log.exception("Main worker error")
-
-        await asyncio.sleep(2)
+        time.sleep(1)
 
 
-if __name__ == "__main__":
-
+if __name__ == '__main__':
     try:
-        asyncio.run(main())
+        main()
 
     except KeyboardInterrupt:
-        log.info("Assistant stopped.")
+        log.info('Assistant shutting down...')
 
-    except Exception:
-        log.exception("Assistant crashed.")
-        raise
+    finally:
+        try:
+            calls.stop()
+        except Exception:
+            pass
+
+        try:
+            client.disconnect()
+        except Exception:
+            pass
