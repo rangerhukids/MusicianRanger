@@ -1,16 +1,17 @@
 {
   "name": "malik-music",
-  "version": "1.0.0",
-  "private": true,
+  "version": "3.0.0",
+  "description": "Premium Telegram Group Music Bot",
   "main": "index.js",
   "scripts": {
-    "start": "node index.js"
+    "start": "node index.js",
+    "assistant": "python assistant.py"
   },
   "engines": {
     "node": ">=20"
   },
   "dependencies": {
-    "better-sqlite3": "^11.8.1",
+    "better-sqlite3": "^11.7.0",
     "dotenv": "^16.4.7",
     "telegraf": "^4.16.3"
   }
